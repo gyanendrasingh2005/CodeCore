@@ -1,0 +1,36 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Submission {
+  id              String           @id @default(uuid())
+  code            String
+  language        String
+  input           String?
+  output          String?
+  executionTimeMs Int?
+  memoryKb        Int?
+  status          SubmissionStatus @default(processing)
+  userId          String
+  questionId      String
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  @@index([userId])
+  @@index([questionId])
+  @@index([status])
+}
+
+enum SubmissionStatus {
+  processing
+  success
+  compile_error
+  runtime_error
+  time_limit_exceeded
+  failure
+}

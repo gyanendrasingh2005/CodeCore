@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CodeRunner — Online Compiler</title>
+    <meta name="description" content="Write, compile and run code online in C++, Java, JavaScript and Python." />
+    <script>
+      // Applies the saved theme before first paint, so switching themes
+      // doesn't cause a flash of the wrong one on reload. Defaults to dark.
+      (function () {
+        try {
+          var saved = localStorage.getItem("coderunner:theme");
+          if (saved !== "light") {
+            document.documentElement.classList.add("dark");
+          }
+        } catch (e) {
+          document.documentElement.classList.add("dark");
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./frontend.tsx"></script>
+  </body>
+</html>

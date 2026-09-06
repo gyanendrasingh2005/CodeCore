@@ -1,0 +1,75 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: coderunner
+      POSTGRES_PASSWORD: coderunner
+      POSTGRES_DB: coderunner
+    ports:
+      - "5432:5432" # exposed to host only for optional local inspection (e.g. psql, a GUI client)
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coderunner"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379" # exposed to host only for optional local inspection (e.g. redis-cli)
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      # Inside the compose network, services reach each other by service
+      # name ("postgres", "redis") rather than "localhost".
+      DATABASE_URL: postgresql://coderunner:coderunner@postgres:5432/coderunner?schema=public
+      REDIS_URL: redis://redis:6379
+      PORT: "8080"
+      FRONTEND_URL: http://localhost:3000
+    ports:
+      - "8080:8080"
+
+  worker:
+    build: ./worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgresql://coderunner:coderunner@postgres:5432/coderunner?schema=public
+      REDIS_URL: redis://redis:6379
+      EXECUTION_TIMEOUT_MS: "10000"
+      PYTHON_BIN: python3
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+
+volumes:
+  postgres_data:
