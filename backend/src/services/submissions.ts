@@ -46,7 +46,7 @@ export async function createAndEnqueueSubmission(data: ValidatedSubmissionInput)
                     output: "Failed to enqueue submission. Please try again.",
                 },
             })
-            .catch((dbErr) => {
+            .catch((dbErr: unknown) => {
                 console.error("Failed to mark unqueued submission failed:", dbErr);
             });
         throw new QueueUnavailableError();

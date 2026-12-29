@@ -1,4 +1,4 @@
-FROM oven/bun:1
+FROM oven/bun:1.5.0
 
 WORKDIR /app
 
@@ -29,7 +29,7 @@ RUN bunx prisma generate
 # other users' job directories, or signal PID 1.
 # - /app and /app/code use mode 0711 (traverse-only for non-root, no listing)
 # - all worker source files and internal folders are restricted to root
-RUN useradd -m -u 10001 -s /bin/false runner \
+RUN (id -u runner >/dev/null 2>&1 || useradd -m -u 10001 -s /bin/false runner) \
     && mkdir -p code \
     && chmod 0711 /app /app/code \
     && find /app -maxdepth 1 -type f -exec chmod 0600 {} + \
