@@ -24,8 +24,15 @@ COPY . .
 # Generates the typed Prisma client into ./generated/prisma.
 RUN bunx prisma generate
 
-# The worker writes temp source files here per submission — created fresh
-# each run, no need to persist it across container restarts.
-RUN mkdir -p code
+# Create a dedicated unprivileged user ("runner") for compiling and executing
+# untrusted user submissions so they cannot read /app source/secrets, list
+# other users' job directories, or signal PID 1.
+# - /app and /app/code use mode 0711 (traverse-only for non-root, no listing)
+# - all worker source files and internal folders are restricted to root
+RUN useradd -m -u 10001 -s /bin/false runner \
+    && mkdir -p code \
+    && chmod 0711 /app /app/code \
+    && find /app -maxdepth 1 -type f -exec chmod 0600 {} + \
+    && chmod 0700 /app/prisma /app/generated /app/node_modules
 
 CMD ["bun", "run", "index.ts"]
