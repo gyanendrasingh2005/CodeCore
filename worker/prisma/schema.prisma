@@ -13,6 +13,10 @@ model Submission {
   language        String
   input           String?
   output          String?
+  stdout          String?
+  stderr          String?
+  exitCode        Int?
+  signal          String?
   executionTimeMs Int?
   memoryKb        Int?
   status          SubmissionStatus @default(processing)
@@ -32,5 +36,8 @@ enum SubmissionStatus {
   compile_error
   runtime_error
   time_limit_exceeded
+  memory_limit_exceeded
+  output_limit_exceeded
+  non_zero_exit
   failure
 }
