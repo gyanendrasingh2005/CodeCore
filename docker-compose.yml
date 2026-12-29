@@ -11,7 +11,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U coderunner"]
+      test: ["CMD-SHELL", "pg_isready -U coderunner -d coderunner"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -19,8 +19,11 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6379:6379" # exposed to host only for optional local inspection (e.g. redis-cli)
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -44,10 +47,22 @@ services:
       FRONTEND_URL: http://localhost:3000
     ports:
       - "8080:8080"
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:8080/health'); if (!r.ok) process.exit(1);"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   worker:
     build: ./worker
     restart: unless-stopped
+    mem_limit: 768m
+    memswap_limit: 768m
+    cpus: "1.0"
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,17 +74,34 @@ services:
       DATABASE_URL: postgresql://coderunner:coderunner@postgres:5432/coderunner?schema=public
       REDIS_URL: redis://redis:6379
       EXECUTION_TIMEOUT_MS: "10000"
+      MEMORY_LIMIT_MB: "256"
+      MAX_OUTPUT_LENGTH: "50000"
+      MAX_JOB_ATTEMPTS: "3"
       PYTHON_BIN: python3
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const fs = require('fs'); const data = JSON.parse(fs.readFileSync('/tmp/worker.heartbeat', 'utf8')); const age = Date.now() - Date.parse(data.ts); if (!data.redisConnected || age > 20000) process.exit(1);"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   frontend:
     build: ./frontend
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
       - "3000:3000"
     environment:
       NODE_ENV: production
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:3000/'); if (!r.ok) process.exit(1);"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
 volumes:
   postgres_data:
+  redis_data:

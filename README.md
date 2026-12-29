@@ -1,202 +1,204 @@
-# Online Compiler
+# CodeCore (Online Compiler)
 
-A minimal online code runner: submit C++, Java, JavaScript or Python code
-from the browser, a worker executes it in a sandboxed subprocess, and the
-result — success, compile error, runtime error, or timeout — is polled back
-to the UI.
+A modular online code compiler and execution platform supporting **C++**, **Java**, **JavaScript**, and **Python**. Code is submitted from a browser editor, persisted in PostgreSQL, queued in Redis, compiled and executed by an isolated background worker, and polled back to the UI with separated `stdout`/`stderr`, exit code, signal, execution time, and memory metrics.
+
+## Tech Stack
+
+- **Frontend:** React 19, TypeScript, Bun, Tailwind CSS v4, CodeMirror 6, Axios
+- **Backend:** Express 5, TypeScript, Bun, Prisma ORM (`@prisma/adapter-pg` + `pg.Pool`), Redis client
+- **Worker:** Bun, TypeScript, Prisma ORM, Redis (`BLMOVE` queue + heartbeat), `g++`, `javac`/`java`, `node`, `python3`
+- **Infrastructure:** PostgreSQL 16, Redis 7 (AOF persistence), Docker Compose
 
 ## Architecture
 
 ```
-frontend/  React + Bun + Tailwind v4 SPA (the UI)
-backend/   Express API — accepts submissions, writes to Postgres, queues to Redis
-worker/    Long-running process — pops jobs from Redis, compiles/runs the code,
-           writes the result back to Postgres
+Browser (frontend :3000)
+   │  POST /submission, GET /submission/:id, GET /health
+   ▼
+Express API (backend :8080) ──► PostgreSQL (Submission table via Prisma)
+   │  LPUSH "problems"
+   ▼
+Redis Queue (redis :6379)
+   │  BLMOVE "problems" -> "problems:processing"
+   ▼
+Worker (unprivileged "runner" user, isolated per-job temp dirs)
+   │  compile & run (timeout / RSS memory / output caps)
+   │  update Submission row (status, stdout, stderr, exitCode, signal, metrics)
+   ▼
+PostgreSQL
 ```
 
-Both `backend` and `worker` talk to the **same** Postgres database (via Prisma)
-and the **same** Redis instance (as a job queue, list key `"problems"`).
+## Project Structure
 
-## Features
+```
+CodeCore/
+├── docker-compose.yml              # Full stack orchestration, resource caps & healthchecks
+├── README.md
+├── backend/
+│   ├── index.ts                    # Slim Express entrypoint, security headers, graceful shutdown
+│   ├── db.ts                       # Centralized pg.Pool + Prisma client
+│   ├── Dockerfile
+│   ├── .env.example                # Placeholder env configuration
+│   ├── prisma/
+│   │   ├── schema.prisma           # Submission model & SubmissionStatus enum
+│   │   └── migrations/             # 5 incremental Prisma migrations
+│   └── src/
+│       ├── config.ts               # Centralized env vars, queue keys, validation limits
+│       ├── lib/redis.ts            # Shared Redis client with exponential reconnect backoff
+│       ├── middleware/rateLimit.ts # Redis-backed per-IP rate limiter for POST /submission
+│       ├── validators/submission.ts# UUID & request payload validation (incl. NUL byte check)
+│       └── services/
+│           ├── health.ts           # Deep health check (backend, DB, Redis, worker, queue)
+│           └── submissions.ts      # DB persistence + enqueue with failure rollback
+├── worker/
+│   ├── index.ts                    # Worker loop, heartbeat, retry, DLQ, crash recovery, shutdown
+│   ├── db.ts                       # Centralized pg.Pool + Prisma client
+│   ├── execution.ts                # Re-export barrel for src/execution/
+│   ├── execution.test.ts           # 25 automated unit & integration tests (bun:test)
+│   ├── Dockerfile                  # Installs toolchains & unprivileged runner user (uid 10001)
+│   ├── .env.example
+│   ├── prisma/schema.prisma        # Matches backend schema
+│   └── src/
+│       ├── config.ts               # Worker env config, queue keys, execution limits
+│       └── execution/
+│           ├── types.ts            # Execution/outcome types
+│           ├── sandbox.ts          # runner uid/gid drop, sanitized env, isolated temp dirs
+│           ├── classify.ts         # Status classification & human-readable error messages
+│           ├── process.ts          # Spawn, timeout, RSS memory polling, OLE cap, NUL stripping
+│           └── index.ts            # runSubmission orchestrator per language
+└── frontend/
+    ├── index.ts                    # Bun SPA server (default port 3000)
+    ├── build.ts                    # Minified production bundler
+    ├── Dockerfile
+    └── src/
+        ├── App.tsx                 # Main editor/input/output layout
+        ├── frontend.tsx            # React root mount
+        ├── index.html
+        ├── components/
+        │   ├── CodeEditor.tsx      # CodeMirror wrapper with Ctrl/Cmd+Enter shortcut
+        │   ├── StatusBadge.tsx     # Status pill, icon, and label mapping
+        │   └── ui/                 # shadcn UI primitives
+        ├── hooks/
+        │   └── useSubmission.ts    # Submission state, polling lifecycle & cleanup
+        ├── lib/
+        │   ├── api.ts              # Typed Axios client & error extractor
+        │   ├── config.ts           # Backend URL, snippets, polling & editor limits
+        │   ├── storage.ts          # Safe localStorage helpers + schema validation
+        │   └── utils.ts            # Tailwind class-merging utility
+        └── types/
+            └── submission.ts       # Shared Submission types
+```
 
-A CodeChef-IDE-style feature set, scoped to the four supported languages:
-
-- **Real code editor** (CodeMirror) with syntax highlighting, line numbers,
-  bracket matching, and auto-closing brackets for C++, Java, JavaScript, and
-  Python.
-- **Custom Input (stdin)** — type input your program reads via `cin`,
-  `Scanner`, `input()`, etc. If left empty, your program still gets an
-  immediate EOF on stdin rather than hanging.
-- **Execution time & memory usage** shown next to the result, sampled per
-  run (via `/proc/<pid>/status` on Linux — an approximation via periodic
-  polling, not exact peak accounting).
-- **Distinct result statuses**: Success, Compile Error, Runtime Error, Time
-  Limit Exceeded (see table below) — not just a generic pass/fail.
-- **Ctrl+Enter / Cmd+Enter** to run from the editor.
-- **Light/dark theme toggle**, persisted across visits.
-- **Font size control** for the editor.
-- **Download** your code as a file, **upload** an existing file into the
-  editor (confirmed before it overwrites anything), and **reset** to the
-  default starter snippet (also confirmed).
-- **Work is saved locally** (code per language, custom input, theme, font
-  size) via `localStorage`, so a page refresh doesn't lose anything.
-
-**Explicitly not included, and why:**
-- **"Wrong Answer" / expected-output comparison** — there's no
-  expected-answer field anywhere in this app; it runs your code and shows
-  you stdout, it doesn't grade it against a reference.
-- **Contest-style "Submit" against hidden test cases** — that needs a
-  problem bank (statements, test cases, scoring) this app has no model for.
-  What exists is the equivalent of CodeChef's "Run" button only.
-
-If you want real grading (`expectedOutput` field + comparison step in the
-worker + a pass/fail indicator), that's a well-defined follow-up — ask and
-it can be added.
-
-## Prerequisites
-
-- [Bun](https://bun.com) v1.1+
-- A PostgreSQL database
-- A Redis instance
-- `g++`, `node`, `python3`, and a JDK (`javac`/`java`) available on PATH
-  wherever the **worker** runs (it shells out to these to compile/run
-  submitted code — not needed if you use Docker, since the worker's
-  Dockerfile installs all of these already)
-
-## Supported languages
-
-| Language   | How it runs                                    |
-|------------|-------------------------------------------------|
-| C++        | `g++` compile, then run the binary               |
-| Java       | `javac`/`java` — submission **must** declare `public class Main` |
-| JavaScript | `node`                                           |
-| Python     | `python3`                                        |
-
-## Submission result statuses
-
-Each submission ends up in exactly one of these states:
-
-| Status                | Meaning                                                  |
-|------------------------|-----------------------------------------------------------|
-| `success`              | Ran to completion with a zero exit code                  |
-| `compile_error`        | Failed to compile (C++/Java), or an interpreter reported a syntax/indentation error (JS/Python) |
-| `runtime_error`        | Compiled/parsed fine but crashed or exited non-zero while running |
-| `time_limit_exceeded`  | Didn't finish within `EXECUTION_TIMEOUT_MS` (default 10s) and was killed |
-| `failure`              | Catch-all for unexpected worker-side errors (e.g. malformed job, DB error) — not something a normal code submission should ever produce |
-
-**What this does *not* do: detect "wrong output."** See the Features section
-above — there is no expected-answer field anywhere in the schema.
-
-JS/Python syntax-error detection works by pattern-matching the interpreter's
-own error output (`SyntaxError`, `IndentationError`) since those languages
-have no separate compile phase — a syntax error and a runtime error are both
-just "the process exited non-zero" until you look at *what* it printed.
-
-## Setup
-
-### Option A — Docker (recommended, one command)
-
-Requires only Docker installed. This spins up Postgres, Redis, the backend,
-the worker, and the frontend together, fully networked.
+## Quick Start (Docker Compose)
 
 ```bash
-docker compose up --build
+docker compose up -d --build
 ```
 
-Then open **http://localhost:3000**. The backend is on `:8080`, Postgres on
-`:5432`, Redis on `:6379` (the last two are exposed to the host only for
-optional local inspection with `psql`/`redis-cli`).
+- **Frontend:** http://localhost:3000
+- **Backend API:** http://localhost:8080
+- **Health Check:** http://localhost:8080/health
+- **PostgreSQL:** `localhost:5432` (volume `codecore_postgres_data`)
+- **Redis:** `localhost:6379` (AOF enabled, volume `codecore_redis_data`)
 
-The backend container automatically runs `prisma migrate deploy` on startup,
-so the database schema is created for you — no manual migration step needed.
+Migrations run automatically when the `backend` container starts (`bunx prisma migrate deploy`).
 
-To stop everything: `docker compose down` (add `-v` to also wipe the Postgres
-volume and start fresh next time).
+To stop the stack: `docker compose down` (add `-v` only if you want to wipe database and Redis volumes).
 
-To rebuild after changing code: `docker compose up --build`.
+## Local Development (Without Docker)
 
-**Note:** building the images requires internet access to download Prisma's
-engine binaries (`bunx prisma generate` runs during the backend/worker image
-build). This could not be executed in the review sandbox used to prepare this
-project (its network policy blocks that download), so the Docker build itself
-has not been run end-to-end — the Dockerfiles and compose file are correct by
-inspection and match the same commands verified working locally, but please
-run `docker compose up --build` yourself and let me know if anything surfaces.
-
-### Option B — Run each service locally with Bun
-
-1. **Backend**
+1. Start PostgreSQL and Redis locally.
+2. **Backend:**
    ```bash
    cd backend
    bun install
-   cp .env.example .env   # fill in DATABASE_URL, REDIS_URL, PORT, FRONTEND_URL
+   cp .env.example .env
    bunx prisma generate
    bunx prisma migrate deploy
    bun run dev
    ```
-
-2. **Worker** (in a separate terminal)
+3. **Worker:**
    ```bash
    cd worker
    bun install
-   cp .env.example .env   # DATABASE_URL and REDIS_URL must match backend's
+   cp .env.example .env   # DATABASE_URL and REDIS_URL must match backend/.env
    bunx prisma generate
    bun run dev
    ```
-
-3. **Frontend** (in a separate terminal)
+4. **Frontend:**
    ```bash
    cd frontend
    bun install
    bun run dev
    ```
-   By default the UI expects the backend at `http://localhost:8080` — see
-   `frontend/src/lib/config.ts` if you deploy the backend elsewhere.
 
-## What this review covered
+## Environment Variables
 
-This project went through a full bug-fix + redesign pass, Docker support, and
-a CodeChef-IDE-style feature pass (custom stdin, execution time/memory,
-distinct error statuses, real code editor, theme/font/persistence). Notably
-fixed, in roughly chronological order:
+### Backend (`backend/.env.example`)
 
-- The backend was constructing its own `PrismaClient` with the **Neon**
-  driver adapter while `db.ts` (unused) and the worker both used the plain
-  **Postgres** adapter — now unified on `@prisma/adapter-pg` everywhere.
-- Frontend was pointed at the wrong backend port (mismatch would have made
-  every request fail).
-- The DB migration was missing the `createdAt`/`updatedAt` columns that
-  `schema.prisma` declared — added a follow-up migration.
-- The worker had no execution timeout, so an infinite-looping submission
-  would hang the whole queue forever — added a hard timeout + output cap.
-- Missing CORS, missing input validation, and a handful of frontend files
-  (`lib/utils.ts`, `components.json`, `styles/globals.css`, real
-  `package.json`/`tsconfig.json`) that were referenced but never actually
-  provided — these were reconstructed to the standard shadcn/Tailwind v4
-  conventions the rest of the code already assumed.
-- The frontend's own stylesheet was never actually imported anywhere, so
-  none of its styles were ever loading — fixed.
-- Removed dead template boilerplate (`APITester.tsx`, an unrelated
-  `/api/hello` demo route) left over from the Bun React scaffold.
-- Added stdin ("Custom Input") support end-to-end: the old worker never
-  piped any input to spawned processes, so any submitted program that tried
-  to read stdin would hang until the timeout killed it.
-- The original execution timeout only killed the direct child process, not
-  any processes it might spawn — switched to POSIX process-group kill
-  (`detached: true` + `process.kill(-pid)`), verified against a real
-  infinite loop in this sandbox (killed cleanly at the configured timeout,
-  not the default 10s).
-- Added execution time and peak-memory tracking (sampled via
-  `/proc/<pid>/status`), verified against a real ~50MB allocation in this
-  sandbox (measured ~59MB peak RSS, consistent with expectations).
+| Variable | Example | Description |
+|---|---|---|
+| `DATABASE_URL` | `postgresql://user:password@localhost:5432/coderunner?schema=public` | PostgreSQL connection string |
+| `REDIS_URL` | `redis://localhost:6379` | Redis connection string |
+| `PORT` | `8080` | Express API port |
+| `FRONTEND_URL` | `http://localhost:3000` | Allowed CORS origin |
+| `RATE_LIMIT_MAX` | `30` | Max `POST /submission` requests per window per IP |
+| `RATE_LIMIT_WINDOW_SEC` | `60` | Rate limit window in seconds |
 
-**What could not be verified in this review sandbox:** `prisma generate`,
-`prisma migrate deploy`, and building the Docker images all require
-downloading files from the internet (Prisma's engine binaries, apt packages,
-Docker Hub base images) that this sandbox's network policy blocks. Backend
-and worker code were typechecked against a local stub of the generated
-client and pass cleanly, and the frontend was fully installed, built, and
-smoke-tested with the real Bun CLI — but the actual database round-trip
-(create/query a submission through Docker) and the Docker build itself have
-not been executed. Run `docker compose up --build` with your own Docker
-installation to complete that verification, and let me know what you see.
+### Worker (`worker/.env.example`)
+
+| Variable | Example | Description |
+|---|---|---|
+| `DATABASE_URL` | `postgresql://user:password@localhost:5432/coderunner?schema=public` | Same PostgreSQL DB as backend |
+| `REDIS_URL` | `redis://localhost:6379` | Same Redis instance as backend |
+| `EXECUTION_TIMEOUT_MS` | `10000` | Per-run wall-clock timeout (ms) |
+| `MEMORY_LIMIT_MB` | `256` | Per-run RSS memory limit (MB) |
+| `MAX_OUTPUT_LENGTH` | `50000` | Max combined output bytes before OLE termination |
+| `MAX_JOB_ATTEMPTS` | `3` | Retry limit for transient infrastructure errors |
+| `PYTHON_BIN` | `python3` | Python executable name |
+
+## API Overview
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/health` | Returns `HEALTHY` / `DEGRADED` (`200`) or `UNHEALTHY` (`503`) with per-service status for `backend`, `database`, `redis`, `worker`, and `queue`. |
+| `POST` | `/submission` | Validates `{ code, language, input?, userId?, questionId? }`, enforces rate limits, persists in PostgreSQL, enqueues to Redis. Returns `201 { message: "processing", id }`, `400`, `413`, `429`, or `503`. |
+| `GET` | `/submission/:id` | Validates UUID format, returns `200 { submission }` (including `status`, `output`, `stdout`, `stderr`, `exitCode`, `signal`, `executionTimeMs`, `memoryKb`), `400`, or `404`. |
+
+## Submission Statuses
+
+| Status | Meaning |
+|---|---|
+| `processing` | Persisted and queued/executing |
+| `success` | Completed with exit code `0` and no signal |
+| `compile_error` | C++/Java compilation failed, or JS/Python raised syntax/indentation error on `stderr` |
+| `runtime_error` | Killed by OS signal (`SIGFPE`, `SIGSEGV`, `SIGABRT`, etc.) or uncaught interpreter/JVM exception |
+| `time_limit_exceeded` | Exceeded `EXECUTION_TIMEOUT_MS` and process group was killed |
+| `memory_limit_exceeded` | Exceeded `MEMORY_LIMIT_MB` (RSS polling + container cap) and was killed |
+| `output_limit_exceeded` | Exceeded `MAX_OUTPUT_LENGTH` bytes and was killed |
+| `non_zero_exit` | Exited cleanly (no signal/crash traceback) with a non-zero exit code |
+| `failure` | Internal worker/enqueue/unsupported-language failure |
+
+## Testing & Verification
+
+```bash
+# Typecheck all services
+docker exec codecore-frontend-1 bunx tsc --noEmit
+docker exec codecore-backend-1 bunx tsc --noEmit
+docker exec codecore-worker-1 bunx tsc --noEmit
+
+# Production frontend build
+docker exec codecore-frontend-1 bun run build
+
+# Worker unit & integration tests (25 tests)
+docker exec codecore-worker-1 bun test execution.test.ts
+
+# Validate Docker Compose config
+docker compose config --quiet
+```
+
+## Known Limitations
+
+- **No authentication / authorization:** The app is an open IDE without user accounts, RBAC, or a submission-history list page.
+- **Public multi-tenant isolation:** Worker execution drops privileges to `runner` (`uid 10001`), strips secrets from `env`, uses `0700` per-job dirs, and enforces container `mem_limit`/`cpus`/`pids_limit`/`no-new-privileges`. For public untrusted traffic, add network-disabled runner isolation (`network_mode: none`) or a kernel sandbox (`nsjail`/`isolate`/Firecracker).
+- **Single-worker recovery:** Startup recovery of `problems:processing` assumes a single worker replica.
