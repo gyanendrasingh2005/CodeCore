@@ -1,0 +1,18 @@
+-- AlterEnum
+ALTER TYPE "SubmissionStatus" ADD VALUE IF NOT EXISTS 'wrong_answer';
+
+-- AlterTable
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "verdict" TEXT;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "compileTimeMs" INTEGER;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "compileExitCode" INTEGER;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "queueWaitMs" INTEGER;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "timeLimitMs" INTEGER;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "memoryLimitMb" INTEGER;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "compilerOutput" TEXT;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "compilerWarnings" TEXT;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "diagnostics" JSONB;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "testResults" JSONB;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "passedTests" INTEGER;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "totalTests" INTEGER;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "sanitizerEnabled" BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE "Submission" ADD COLUMN IF NOT EXISTS "expectedOutput" TEXT;

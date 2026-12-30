@@ -8,22 +8,36 @@ datasource db {
 }
 
 model Submission {
-  id              String           @id @default(uuid())
-  code            String
-  language        String
-  input           String?
-  output          String?
-  stdout          String?
-  stderr          String?
-  exitCode        Int?
-  signal          String?
-  executionTimeMs Int?
-  memoryKb        Int?
-  status          SubmissionStatus @default(processing)
-  userId          String
-  questionId      String
-  createdAt       DateTime         @default(now())
-  updatedAt       DateTime         @updatedAt
+  id               String           @id @default(uuid())
+  code             String
+  language         String
+  input            String?
+  expectedOutput   String?
+  output           String?
+  stdout           String?
+  stderr           String?
+  exitCode         Int?
+  signal           String?
+  verdict          String?
+  compileTimeMs    Int?
+  compileExitCode  Int?
+  queueWaitMs      Int?
+  timeLimitMs      Int?
+  memoryLimitMb    Int?
+  compilerOutput   String?
+  compilerWarnings String?
+  diagnostics      Json?
+  testResults      Json?
+  passedTests      Int?
+  totalTests       Int?
+  sanitizerEnabled Boolean          @default(false)
+  executionTimeMs  Int?
+  memoryKb         Int?
+  status           SubmissionStatus @default(processing)
+  userId           String
+  questionId       String
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
 
   @@index([userId])
   @@index([questionId])
@@ -33,6 +47,7 @@ model Submission {
 enum SubmissionStatus {
   processing
   success
+  wrong_answer
   compile_error
   runtime_error
   time_limit_exceeded
@@ -41,3 +56,10 @@ enum SubmissionStatus {
   non_zero_exit
   failure
 }
+
+
+
+
+
+
+
