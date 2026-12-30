@@ -18,6 +18,10 @@ export async function createAndEnqueueSubmission(data: ValidatedSubmissionInput)
             code: data.code,
             language: data.language,
             input: data.input,
+            expectedOutput: data.expectedOutput,
+            timeLimitMs: data.timeLimitMs,
+            memoryLimitMb: data.memoryLimitMb,
+            sanitizerEnabled: data.enableSanitizers,
             status: "processing",
         },
     });
@@ -32,6 +36,12 @@ export async function createAndEnqueueSubmission(data: ValidatedSubmissionInput)
                 code: submission.code,
                 language: submission.language,
                 input: submission.input,
+                expectedOutput: data.expectedOutput,
+                testCases: data.testCases,
+                timeLimitMs: data.timeLimitMs,
+                memoryLimitMb: data.memoryLimitMb,
+                enableSanitizers: data.enableSanitizers,
+                strictInput: data.strictInput,
                 attempts: 0,
                 enqueuedAt: new Date().toISOString(),
             })
@@ -43,6 +53,7 @@ export async function createAndEnqueueSubmission(data: ValidatedSubmissionInput)
                 where: { id: submission.id },
                 data: {
                     status: "failure",
+                    verdict: "Internal Execution Error",
                     output: "Failed to enqueue submission. Please try again.",
                 },
             })
