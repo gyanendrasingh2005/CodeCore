@@ -2,9 +2,10 @@ import "dotenv/config";
 import fs from "fs";
 import path from "path";
 import { createClient } from "redis";
+import { Prisma } from "./generated/prisma/client";
 import { pool, prisma } from "./db.ts";
 import { QUEUE_KEYS, REDIS_URL, WORKER_CONFIG } from "./src/config.ts";
-import { runSubmission } from "./src/execution/index.ts";
+import { runSubmission, type TestCaseInput } from "./src/execution/index.ts";
 
 function createRedisClient(label: string) {
     const client = createClient({
@@ -117,7 +118,19 @@ async function processJob(rawJob: string): Promise<void> {
         parsed = JSON.parse(rawJob) as Record<string, unknown>;
         submissionId =
             typeof parsed?.submissionId === "string" ? parsed.submissionId : undefined;
-        const { code, language, userId, input } = parsed ?? {};
+        const {
+            code,
+            language,
+            userId,
+            input,
+            enqueuedAt,
+            timeLimitMs,
+            memoryLimitMb,
+            enableSanitizers,
+            strictInput,
+            expectedOutput,
+            testCases,
+        } = parsed ?? {};
 
         if (!submissionId || typeof code !== "string" || typeof language !== "string") {
             console.error("Malformed job on queue, moving to failed queue:", parsed);
@@ -126,13 +139,26 @@ async function processJob(rawJob: string): Promise<void> {
             return;
         }
 
+        const queueWaitMs =
+            typeof enqueuedAt === "string" && Number.isFinite(Date.parse(enqueuedAt))
+                ? Math.max(0, Date.now() - Date.parse(enqueuedAt))
+                : null;
+
         console.log(`Processing submission ${submissionId} for user ${String(userId ?? "unknown")}`);
 
         const result = await runSubmission(
             language,
             code,
             typeof input === "string" ? input : undefined,
-            codeDir
+            codeDir,
+            {
+                timeoutMs: typeof timeLimitMs === "number" ? timeLimitMs : undefined,
+                memoryLimitMb: typeof memoryLimitMb === "number" ? memoryLimitMb : undefined,
+                enableSanitizers: Boolean(enableSanitizers),
+                strictInput: Boolean(strictInput),
+                expectedOutput: typeof expectedOutput === "string" ? expectedOutput : undefined,
+                testCases: Array.isArray(testCases) ? (testCases as TestCaseInput[]) : undefined,
+            }
         );
 
         await prisma.submission.update({
@@ -143,6 +169,25 @@ async function processJob(rawJob: string): Promise<void> {
                 stderr: result.stderr,
                 exitCode: result.exitCode,
                 signal: result.signal,
+                verdict: result.verdict,
+                compileTimeMs: result.compileTimeMs,
+                compileExitCode: result.compileExitCode,
+                queueWaitMs,
+                timeLimitMs: result.timeLimitMs,
+                memoryLimitMb: result.memoryLimitMb,
+                compilerOutput: result.compilerOutput,
+                compilerWarnings: result.compilerWarnings,
+                diagnostics:
+                    result.diagnostics.length > 0
+                        ? (result.diagnostics as unknown as Prisma.InputJsonValue)
+                        : Prisma.DbNull,
+                testResults:
+                    result.testResults !== null
+                        ? (result.testResults as unknown as Prisma.InputJsonValue)
+                        : Prisma.DbNull,
+                passedTests: result.passedTests,
+                totalTests: result.totalTests,
+                sanitizerEnabled: result.sanitizerEnabled,
                 status: result.status,
                 executionTimeMs: result.executionTimeMs,
                 memoryKb: result.memoryKb,

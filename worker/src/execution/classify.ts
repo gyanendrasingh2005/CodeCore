@@ -24,6 +24,33 @@ const JAVA_RUNTIME_ERROR_PATTERNS: RegExp[] = [
     /java\.lang\.[A-Za-z]*Exception/i,
 ];
 
+const SANITIZER_ERROR_PATTERNS: RegExp[] = [
+    /AddressSanitizer/i,
+    /UndefinedBehaviorSanitizer/i,
+    /SUMMARY: (AddressSanitizer|UndefinedBehaviorSanitizer)/i,
+    /:\s*runtime error:/i,
+];
+
+const VERDICT_LABELS: Record<SubmissionStatus, string> = {
+    success: "Success",
+    wrong_answer: "Wrong Answer",
+    compile_error: "Compilation Error",
+    runtime_error: "Runtime Error",
+    time_limit_exceeded: "Time Limit Exceeded",
+    memory_limit_exceeded: "Memory Limit Exceeded",
+    output_limit_exceeded: "Output Limit Exceeded",
+    non_zero_exit: "Non-zero Exit",
+    failure: "Internal Execution Error",
+};
+
+export function statusToVerdict(
+    status: SubmissionStatus,
+    hasTestCases: boolean
+): string {
+    if (status === "success" && hasTestCases) return "Accepted";
+    return VERDICT_LABELS[status];
+}
+
 export function formatSignalMessage(signal: NodeJS.Signals): string {
     const description = SIGNAL_DESCRIPTIONS[signal];
     if (description) {
@@ -44,9 +71,14 @@ export function formatFailureOutput(
         case "time_limit_exceeded":
             diagnostic = `Time Limit Exceeded: Execution exceeded ${limits.timeoutMs} ms and was terminated.`;
             break;
-        case "memory_limit_exceeded":
-            diagnostic = `Memory Limit Exceeded: Process exceeded ${limits.memoryLimitMb} MB and was terminated.`;
+        case "memory_limit_exceeded": {
+            const usedMb =
+                run.peakMemoryKb !== null
+                    ? ` (peak ${(run.peakMemoryKb / 1024).toFixed(1)} MB)`
+                    : "";
+            diagnostic = `Memory Limit Exceeded: Process exceeded ${limits.memoryLimitMb} MB${usedMb} and was terminated.`;
             break;
+        }
         case "output_limit_exceeded":
             diagnostic = `Output Limit Exceeded: Output exceeded ${limits.maxOutputLength} bytes and the process was terminated.`;
             break;
@@ -127,7 +159,8 @@ export function classifyInterpretedRun(run: RunResult): SubmissionStatus {
 
 export function classifyCompiledRun(
     run: RunResult,
-    language: "cpp" | "java" = "cpp"
+    language: "cpp" | "java" = "cpp",
+    sanitizerEnabled = false
 ): SubmissionStatus {
     if (run.timedOut) return "time_limit_exceeded";
     if (run.memoryLimitExceeded) return "memory_limit_exceeded";
@@ -135,6 +168,14 @@ export function classifyCompiledRun(
     if (run.spawnError) return "failure";
     if (run.signal) return "runtime_error";
     if (run.exitCode === 0) return "success";
+
+    if (
+        language === "cpp" &&
+        sanitizerEnabled &&
+        SANITIZER_ERROR_PATTERNS.some((p) => p.test(run.stderr))
+    ) {
+        return "runtime_error";
+    }
 
     if (
         language === "java" &&

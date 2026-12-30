@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import fs from "fs";
+import os from "os";
 import { EXECUTION_LIMITS } from "../config.ts";
 import { buildSandboxEnv, getRunnerIdentity } from "./sandbox.ts";
 import type { RunOptions, RunResult } from "./types.ts";
@@ -11,9 +12,25 @@ function appendCapped(current: string, chunk: string, maxLen: number): string {
 }
 
 /**
+ * Converts a POSIX termination signal into the conventional shell exit code
+ * (128 + signal number, e.g. SIGSEGV=139, SIGFPE=136, SIGABRT=134, SIGKILL=137).
+ */
+function resolveExitCode(
+    exitCode: number | null,
+    signal: NodeJS.Signals | null
+): number | null {
+    if (exitCode !== null) return exitCode;
+    if (!signal) return null;
+    const signalMap = os.constants.signals as Record<string, number>;
+    const signo = signalMap[signal];
+    return typeof signo === "number" ? 128 + signo : null;
+}
+
+/**
  * Spawns a command with sanitized env, optional privilege drop, process-group
- * timeout kill, RSS memory polling (MLE), output size cap (OLE), separate
- * stdout/stderr capture, and UTF-8 NUL-byte stripping for PostgreSQL safety.
+ * timeout kill, RSS memory polling (MLE), output size cap (OLE), monotonic
+ * duration timing (performance.now), separate stdout/stderr capture, and
+ * UTF-8 NUL-byte stripping for PostgreSQL safety.
  */
 export function runProcess(
     command: string,
@@ -26,16 +43,20 @@ export function runProcess(
     const maxOutputLength = options.maxOutputLength ?? EXECUTION_LIMITS.defaultMaxOutputLength;
 
     return new Promise((resolve) => {
-        const startedAt = Date.now();
+        const startedAt = performance.now();
         const canUseProcessGroup = process.platform !== "win32";
         const runner = options.dropPrivileges ? getRunnerIdentity() : null;
         const cwd = options.cwd ?? process.cwd();
+
+        const env = options.dropPrivileges
+            ? { ...buildSandboxEnv(cwd), ...(options.extraEnv ?? {}) }
+            : undefined;
 
         let child: ChildProcessWithoutNullStreams;
         try {
             child = spawn(command, args, {
                 cwd,
-                env: options.dropPrivileges ? buildSandboxEnv(cwd) : undefined,
+                env,
                 detached: canUseProcessGroup,
                 ...(runner ? { uid: runner.uid, gid: runner.gid } : {}),
             });
@@ -51,7 +72,7 @@ export function runProcess(
                 timedOut: false,
                 memoryLimitExceeded: false,
                 outputLimitExceeded: false,
-                durationMs: Date.now() - startedAt,
+                durationMs: Math.round(performance.now() - startedAt),
                 peakMemoryKb: null,
             });
             return;
@@ -146,13 +167,13 @@ export function runProcess(
                 output,
                 stdout,
                 stderr,
-                exitCode,
+                exitCode: resolveExitCode(exitCode, signal),
                 signal,
                 spawnError,
                 timedOut,
                 memoryLimitExceeded,
                 outputLimitExceeded,
-                durationMs: Date.now() - startedAt,
+                durationMs: Math.round(performance.now() - startedAt),
                 peakMemoryKb,
             });
         }
