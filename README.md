@@ -1,6 +1,6 @@
 # CodeCore (Online Compiler)
 
-A modular online code compiler and execution platform supporting **C++**, **Java**, **JavaScript**, and **Python**. Code is submitted from a browser editor, persisted in PostgreSQL, queued in Redis, compiled and executed by an isolated background worker, and polled back to the UI with separated `stdout`/`stderr`, exit code, signal, execution time, and memory metrics.
+A modular online code compiler and execution platform supporting **C++**, **Java**, **JavaScript**, and **Python**. Code is submitted from a browser editor, persisted in PostgreSQL, queued in Redis, compiled and executed by an isolated background worker, and polled back to a tabbed UI showing separated `stdout`/`stderr`, structured compiler diagnostics & warnings, test-case grading (`Accepted` / `Wrong Answer` with hidden-case protection), POSIX exit codes/signals, and separate compile, execution, queue-wait, and memory metrics.
 
 ## Tech Stack
 
@@ -41,7 +41,7 @@ CodeCore/
 │   ├── .env.example                # Placeholder env configuration
 │   ├── prisma/
 │   │   ├── schema.prisma           # Submission model & SubmissionStatus enum
-│   │   └── migrations/             # 5 incremental Prisma migrations
+│   │   └── migrations/             # 6 incremental Prisma migrations
 │   └── src/
 │       ├── config.ts               # Centralized env vars, queue keys, validation limits
 │       ├── lib/redis.ts            # Shared Redis client with exponential reconnect backoff
@@ -54,18 +54,19 @@ CodeCore/
 │   ├── index.ts                    # Worker loop, heartbeat, retry, DLQ, crash recovery, shutdown
 │   ├── db.ts                       # Centralized pg.Pool + Prisma client
 │   ├── execution.ts                # Re-export barrel for src/execution/
-│   ├── execution.test.ts           # 25 automated unit & integration tests (bun:test)
-│   ├── Dockerfile                  # Installs toolchains & unprivileged runner user (uid 10001)
+│   ├── execution.test.ts           # 41 automated unit & integration tests (bun:test)
+│   ├── Dockerfile                  # Pinned oven/bun:1.5.0, toolchains & runner user (uid 10001)
 │   ├── .env.example
 │   ├── prisma/schema.prisma        # Matches backend schema
 │   └── src/
 │       ├── config.ts               # Worker env config, queue keys, execution limits
 │       └── execution/
-│           ├── types.ts            # Execution/outcome types
+│           ├── types.ts            # Execution, diagnostic & test-case types
 │           ├── sandbox.ts          # runner uid/gid drop, sanitized env, isolated temp dirs
-│           ├── classify.ts         # Status classification & human-readable error messages
-│           ├── process.ts          # Spawn, timeout, RSS memory polling, OLE cap, NUL stripping
-│           └── index.ts            # runSubmission orchestrator per language
+│           ├── diagnostics.ts      # GCC/ld/javac parser, warning extraction & output checker
+│           ├── classify.ts         # Status/verdict classification & error messages
+│           ├── process.ts          # Monotonic timing, timeout, RSS polling, OLE, POSIX exit codes
+│           └── index.ts            # runSubmission orchestrator, test cases & C++ strict stdin probe
 └── frontend/
     ├── index.ts                    # Bun SPA server (default port 3000)
     ├── build.ts                    # Minified production bundler
@@ -76,6 +77,7 @@ CodeCore/
         ├── index.html
         ├── components/
         │   ├── CodeEditor.tsx      # CodeMirror wrapper with Ctrl/Cmd+Enter shortcut
+        │   ├── ResultPanel.tsx     # 6-tab Output, Compile/Runtime Errors, Tests, Metrics, Warnings
         │   ├── StatusBadge.tsx     # Status pill, icon, and label mapping
         │   └── ui/                 # shadcn UI primitives
         ├── hooks/
@@ -162,22 +164,37 @@ To stop the stack: `docker compose down` (add `-v` only if you want to wipe data
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Returns `HEALTHY` / `DEGRADED` (`200`) or `UNHEALTHY` (`503`) with per-service status for `backend`, `database`, `redis`, `worker`, and `queue`. |
-| `POST` | `/submission` | Validates `{ code, language, input?, userId?, questionId? }`, enforces rate limits, persists in PostgreSQL, enqueues to Redis. Returns `201 { message: "processing", id }`, `400`, `413`, `429`, or `503`. |
-| `GET` | `/submission/:id` | Validates UUID format, returns `200 { submission }` (including `status`, `output`, `stdout`, `stderr`, `exitCode`, `signal`, `executionTimeMs`, `memoryKb`), `400`, or `404`. |
+| `POST` | `/submission` | Validates `{ code, language, input?, expectedOutput?, testCases?, timeLimitMs?, memoryLimitMb?, enableSanitizers?, strictInput?, userId?, questionId? }`, enforces rate limits, persists in PostgreSQL, enqueues to Redis. Returns `201 { message: "processing", id }`, `400`, `413`, `429`, or `503`. |
+| `GET` | `/submission/:id` | Validates UUID format, returns `200 { submission }` (including `status`, `verdict`, `output`, `stdout`, `stderr`, `exitCode`, `signal`, `compileTimeMs`, `compileExitCode`, `executionTimeMs`, `queueWaitMs`, `memoryKb`, `timeLimitMs`, `memoryLimitMb`, `compilerOutput`, `compilerWarnings`, `diagnostics`, `testResults`, `passedTests`, `totalTests`, `sanitizerEnabled`), `400`, or `404`. |
+
+### Optional `POST /submission` Fields
+- `expectedOutput`: single expected stdout string (evaluated as 1 public test case → `Accepted` / `Wrong Answer`).
+- `testCases`: array (max `20`) of `{ input?, expectedOutput, isHidden? }`. Hidden cases never store or return `input`, `expectedOutput`, or `actualOutput`.
+- `timeLimitMs`: per-run limit (`100`–`10000` ms, default `10000`).
+- `memoryLimitMb`: per-run RSS limit (`32`–`512` MB, default `256`).
+- `enableSanitizers`: opt-in C++ `-fsanitize=address,undefined` mode (off by default due to runtime/memory overhead).
+- `strictInput`: C++ `std::cin` unused-input & parse-failure inspection (enabled **automatically by default** for C++ without changing `stdout`; pass `false` to opt out).
 
 ## Submission Statuses
 
 | Status | Meaning |
 |---|---|
 | `processing` | Persisted and queued/executing |
-| `success` | Completed with exit code `0` and no signal |
+| `success` | Completed with exit code `0` and no signal (`verdict`: `"Success"`, or `"Accepted"` when test cases all pass) |
+| `wrong_answer` | Executed cleanly, but one or more test cases / `expectedOutput` did not match |
 | `compile_error` | C++/Java compilation failed, or JS/Python raised syntax/indentation error on `stderr` |
-| `runtime_error` | Killed by OS signal (`SIGFPE`, `SIGSEGV`, `SIGABRT`, etc.) or uncaught interpreter/JVM exception |
-| `time_limit_exceeded` | Exceeded `EXECUTION_TIMEOUT_MS` and process group was killed |
-| `memory_limit_exceeded` | Exceeded `MEMORY_LIMIT_MB` (RSS polling + container cap) and was killed |
+| `runtime_error` | Killed by OS signal (`SIGFPE`, `SIGSEGV`, `SIGABRT`, etc. — exit code `128 + signo`), uncaught interpreter/JVM exception, or ASan/UBSan trap |
+| `time_limit_exceeded` | Exceeded `timeLimitMs` and process group was killed |
+| `memory_limit_exceeded` | Exceeded `memoryLimitMb` (RSS polling + container cap) and was killed |
 | `output_limit_exceeded` | Exceeded `MAX_OUTPUT_LENGTH` bytes and was killed |
 | `non_zero_exit` | Exited cleanly (no signal/crash traceback) with a non-zero exit code |
 | `failure` | Internal worker/enqueue/unsupported-language failure |
+
+## C++ Compiler Diagnostics & Strict Input Behavior
+
+- Compiles with `g++ -Wall -Wextra` (Java with `javac -Xlint:all`); warnings are extracted separately from errors.
+- `compileTimeMs` and `executionTimeMs` are measured separately with `performance.now()`; `queueWaitMs` is tracked separately from `enqueuedAt`.
+- **Automatic strict stdin check (C++):** injects a small `atexit()` probe via `g++ -include` (never editing user source code) that checks `std::cin` directly — including with `ios::sync_with_stdio(false)` — and writes findings to an isolated marker file so `stdout` stays untouched (e.g., `cin >> n` with `10 15` still prints `10` and reports unused input `"15"` in `stderr`/`verdict`). Trailing whitespace/newlines are ignored. Not instrumented for Java/Python/JS or multi-test-case runs (`testCases.length > 1`).
 
 ## Testing & Verification
 
@@ -190,7 +207,7 @@ docker exec codecore-worker-1 bunx tsc --noEmit
 # Production frontend build
 docker exec codecore-frontend-1 bun run build
 
-# Worker unit & integration tests (25 tests)
+# Worker unit & integration tests (41 tests)
 docker exec codecore-worker-1 bun test execution.test.ts
 
 # Validate Docker Compose config
@@ -199,6 +216,8 @@ docker compose config --quiet
 
 ## Known Limitations
 
-- **No authentication / authorization:** The app is an open IDE without user accounts, RBAC, or a submission-history list page.
+- **No authentication / authorization:** The app is an open IDE without user accounts, RBAC, persistent `Problem`/`TestCase` tables, or a submission-history list page (test cases are passed per submission).
+- **Strict stdin scope:** Automatic unused-input detection runs for C++ normal exits only (`atexit` does not fire on crashes/TLE/MLE/`_exit`).
+- **Memory polling granularity:** Fast runs finishing under `20ms` may record `memoryKb: null`.
 - **Public multi-tenant isolation:** Worker execution drops privileges to `runner` (`uid 10001`), strips secrets from `env`, uses `0700` per-job dirs, and enforces container `mem_limit`/`cpus`/`pids_limit`/`no-new-privileges`. For public untrusted traffic, add network-disabled runner isolation (`network_mode: none`) or a kernel sandbox (`nsjail`/`isolate`/Firecracker).
 - **Single-worker recovery:** Startup recovery of `problems:processing` assumes a single worker replica.
