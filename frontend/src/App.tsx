@@ -12,7 +12,8 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { CodeEditor } from "@/components/CodeEditor";
-import { STATUS_LABELS, StatusBadge } from "@/components/StatusBadge";
+import { ResultPanel } from "@/components/ResultPanel";
+import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -35,12 +36,8 @@ import {
 } from "@/lib/config";
 import { parseCodeByLanguage, readStorage, writeStorage } from "@/lib/storage";
 
-const LIMIT_WARNING_STATUSES = new Set([
-  "time_limit_exceeded",
-  "memory_limit_exceeded",
-  "output_limit_exceeded",
-  "non_zero_exit",
-]);
+const INPUT_PLACEHOLDER =
+  "Optional — typed here is what your program reads from stdin (e.g. via cin, Scanner, input()).";
 
 export function App() {
   const [language, setLanguage] = useState<Language>(() =>
@@ -56,6 +53,7 @@ export function App() {
   const [customInput, setCustomInput] = useState(() =>
     readStorage(STORAGE_KEYS.customInput, "", (raw) => raw)
   );
+  const [expectedOutput, setExpectedOutput] = useState("");
 
   const [theme, setTheme] = useState<"light" | "dark">(() =>
     readStorage(STORAGE_KEYS.theme, "dark" as const, (raw) =>
@@ -73,17 +71,7 @@ export function App() {
   );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const {
-    status,
-    output,
-    stdout,
-    stderr,
-    errorMessage,
-    executionTimeMs,
-    memoryKb,
-    isProcessing,
-    run,
-  } = useSubmission();
+  const { status, submission, errorMessage, isProcessing, run } = useSubmission();
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -107,6 +95,8 @@ export function App() {
   }, [fontSize]);
 
   const code = codeByLanguage[language];
+  const executionTimeMs = submission?.executionTimeMs ?? null;
+  const memoryKb = submission?.memoryKb ?? null;
   const showRunMetrics = executionTimeMs !== null || memoryKb !== null;
 
   function updateCode(value: string) {
@@ -114,7 +104,9 @@ export function App() {
   }
 
   function submitCode() {
-    void run(code, language, customInput);
+    void run(code, language, customInput, {
+      expectedOutput: expectedOutput.trim() ? expectedOutput : undefined,
+    });
   }
 
   function downloadCode() {
@@ -277,18 +269,34 @@ export function App() {
         </div>
 
         <div className="flex min-h-0 flex-col overflow-hidden">
-          <div className="flex min-h-0 flex-[2] flex-col overflow-hidden border-b border-border">
-            <div className="flex h-12 shrink-0 items-center justify-between border-b border-border bg-card px-4">
-              <h2 className="text-sm font-semibold">Custom Input</h2>
-              <span className="text-xs text-muted-foreground">stdin</span>
+          <div className="grid min-h-0 flex-[2] grid-cols-1 overflow-hidden border-b border-border sm:grid-cols-2">
+            <div className="flex min-h-0 flex-col overflow-hidden border-b border-border sm:border-b-0 sm:border-r">
+              <div className="flex h-12 shrink-0 items-center justify-between border-b border-border bg-card px-4">
+                <h2 className="text-sm font-semibold">Custom Input</h2>
+                <span className="text-xs text-muted-foreground">stdin</span>
+              </div>
+              <textarea
+                value={customInput}
+                onChange={(e) => setCustomInput(e.target.value.slice(0, MAX_INPUT_LENGTH))}
+                placeholder={INPUT_PLACEHOLDER}
+                className="flex-1 resize-none bg-background p-3 font-mono text-sm leading-relaxed outline-none placeholder:text-muted-foreground"
+                spellCheck={false}
+              />
             </div>
-            <textarea
-              value={customInput}
-              onChange={(e) => setCustomInput(e.target.value.slice(0, MAX_INPUT_LENGTH))}
-              placeholder="Optional — typed here is what your program reads from stdin (e.g. via cin, Scanner, input())."
-              className="flex-1 resize-none bg-background p-3 font-mono text-sm leading-relaxed outline-none placeholder:text-muted-foreground"
-              spellCheck={false}
-            />
+
+            <div className="flex min-h-0 flex-col overflow-hidden">
+              <div className="flex h-12 shrink-0 items-center justify-between border-b border-border bg-card px-4">
+                <h2 className="text-sm font-semibold">Expected Output</h2>
+                <span className="text-xs text-muted-foreground">optional check</span>
+              </div>
+              <textarea
+                value={expectedOutput}
+                onChange={(e) => setExpectedOutput(e.target.value)}
+                placeholder="Optional — paste expected stdout to verify Accepted / Wrong Answer."
+                className="flex-1 resize-none bg-background p-3 font-mono text-sm leading-relaxed outline-none placeholder:text-muted-foreground"
+                spellCheck={false}
+              />
+            </div>
           </div>
 
           <div className="flex min-h-0 flex-[3] flex-col overflow-hidden">
@@ -301,49 +309,16 @@ export function App() {
                     {memoryKb !== null && <span>{(memoryKb / 1024).toFixed(1)} MB</span>}
                   </span>
                 )}
-                <StatusBadge status={status} />
+                <StatusBadge status={status} labelOverride={submission?.verdict} />
               </div>
             </div>
 
-            <div className="flex-1 overflow-auto p-4">
-              {errorMessage ? (
-                <div className="rounded-lg border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive">
-                  {errorMessage}
-                </div>
-              ) : stdout && stderr ? (
-                <div className="space-y-4">
-                  {LIMIT_WARNING_STATUSES.has(status) && (
-                    <div className="rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs font-medium text-warning">
-                      {STATUS_LABELS[status]}
-                    </div>
-                  )}
-                  <div>
-                    <p className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                      stdout
-                    </p>
-                    <pre className="whitespace-pre-wrap font-mono text-sm text-foreground">
-                      {stdout}
-                    </pre>
-                  </div>
-                  <div className="rounded-lg border border-destructive/30 bg-destructive/10 p-3">
-                    <p className="mb-1 text-xs font-medium uppercase tracking-wide text-destructive">
-                      stderr
-                    </p>
-                    <pre className="whitespace-pre-wrap font-mono text-sm text-destructive">
-                      {stderr}
-                    </pre>
-                  </div>
-                </div>
-              ) : output ? (
-                <pre className="whitespace-pre-wrap font-mono text-sm text-foreground">{output}</pre>
-              ) : (
-                <div className="flex h-full items-center justify-center text-center text-sm text-muted-foreground">
-                  {isProcessing
-                    ? "Running your code…"
-                    : "Output will appear here after you run your code."}
-                </div>
-              )}
-            </div>
+            <ResultPanel
+              status={status}
+              submission={submission}
+              errorMessage={errorMessage}
+              isProcessing={isProcessing}
+            />
           </div>
         </div>
       </div>

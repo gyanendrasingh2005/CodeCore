@@ -12,7 +12,8 @@ export const STATUS_LABELS: Record<SubmissionStatus, string> = {
   idle: "Ready",
   processing: "Running…",
   success: "Success",
-  compile_error: "Compile Error",
+  wrong_answer: "Wrong Answer",
+  compile_error: "Compilation Error",
   time_limit_exceeded: "Time Limit Exceeded",
   memory_limit_exceeded: "Memory Limit Exceeded",
   output_limit_exceeded: "Output Limit Exceeded",
@@ -26,6 +27,7 @@ const STATUS_STYLES: Record<SubmissionStatus, string> = {
   idle: "bg-secondary text-secondary-foreground",
   processing: "bg-warning/20 text-warning",
   success: "bg-success/20 text-success",
+  wrong_answer: "bg-destructive/20 text-destructive",
   compile_error: "bg-warning/20 text-warning",
   time_limit_exceeded: "bg-warning/20 text-warning",
   memory_limit_exceeded: "bg-destructive/20 text-destructive",
@@ -48,6 +50,7 @@ function StatusIcon({ status }: { status: SubmissionStatus }) {
       return <AlertTriangle className="size-3.5" />;
     case "time_limit_exceeded":
       return <Clock className="size-3.5" />;
+    case "wrong_answer":
     case "memory_limit_exceeded":
     case "runtime_error":
     case "failure":
@@ -58,7 +61,13 @@ function StatusIcon({ status }: { status: SubmissionStatus }) {
   }
 }
 
-export function StatusBadge({ status }: { status: SubmissionStatus }) {
+export function StatusBadge({
+  status,
+  labelOverride,
+}: {
+  status: SubmissionStatus;
+  labelOverride?: string | null;
+}) {
   return (
     <span
       className={cn(
@@ -67,7 +76,7 @@ export function StatusBadge({ status }: { status: SubmissionStatus }) {
       )}
     >
       <StatusIcon status={status} />
-      {STATUS_LABELS[status]}
+      {labelOverride || STATUS_LABELS[status]}
     </span>
   );
 }

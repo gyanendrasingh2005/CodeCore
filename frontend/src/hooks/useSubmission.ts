@@ -9,28 +9,31 @@ import {
   POLL_TIMEOUT_MS,
   type Language,
 } from "@/lib/config";
-import type { SubmissionStatus } from "@/types/submission";
+import type { SubmissionRecord, SubmissionStatus } from "@/types/submission";
+
+export interface RunOptions {
+  expectedOutput?: string;
+  enableSanitizers?: boolean;
+  strictInput?: boolean;
+}
 
 export interface UseSubmissionResult {
   status: SubmissionStatus;
-  output: string;
-  stdout: string;
-  stderr: string;
+  submission: SubmissionRecord | null;
   errorMessage: string;
-  executionTimeMs: number | null;
-  memoryKb: number | null;
   isProcessing: boolean;
-  run: (code: string, language: Language, input: string) => Promise<void>;
+  run: (
+    code: string,
+    language: Language,
+    input: string,
+    options?: RunOptions
+  ) => Promise<void>;
 }
 
 export function useSubmission(): UseSubmissionResult {
   const [status, setStatus] = useState<SubmissionStatus>("idle");
-  const [output, setOutput] = useState("");
-  const [stdout, setStdout] = useState("");
-  const [stderr, setStderr] = useState("");
+  const [submission, setSubmission] = useState<SubmissionRecord | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
-  const [executionTimeMs, setExecutionTimeMs] = useState<number | null>(null);
-  const [memoryKb, setMemoryKb] = useState<number | null>(null);
 
   const activeSubmissionId = useRef<string | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -65,24 +68,14 @@ export function useSubmission(): UseSubmissionResult {
     }
 
     try {
-      const submission = await fetchSubmission(submissionId);
+      const record = await fetchSubmission(submissionId);
       if (!isMounted.current || activeSubmissionId.current !== submissionId) {
         return;
       }
 
-      if (submission.status !== "processing") {
-        setStatus(submission.status);
-        setOutput(submission.output || "(no output)");
-        setStdout(typeof submission.stdout === "string" ? submission.stdout : "");
-        setStderr(typeof submission.stderr === "string" ? submission.stderr : "");
-        setExecutionTimeMs(
-          typeof submission.executionTimeMs === "number"
-            ? submission.executionTimeMs
-            : null
-        );
-        setMemoryKb(
-          typeof submission.memoryKb === "number" ? submission.memoryKb : null
-        );
+      if (record.status !== "processing") {
+        setStatus(record.status);
+        setSubmission(record);
         return;
       }
 
@@ -101,7 +94,12 @@ export function useSubmission(): UseSubmissionResult {
     }
   }
 
-  async function run(code: string, language: Language, input: string) {
+  async function run(
+    code: string,
+    language: Language,
+    input: string,
+    options?: RunOptions
+  ) {
     if (status === "processing") return;
 
     if (!code.trim()) {
@@ -112,16 +110,21 @@ export function useSubmission(): UseSubmissionResult {
 
     clearPollTimer();
     setStatus("processing");
-    setOutput("");
-    setStdout("");
-    setStderr("");
+    setSubmission(null);
     setErrorMessage("");
-    setExecutionTimeMs(null);
-    setMemoryKb(null);
     activeSubmissionId.current = null;
 
     try {
-      const submissionId = await createSubmission({ code, language, input });
+      const submissionId = await createSubmission({
+        code,
+        language,
+        input,
+        ...(options?.expectedOutput
+          ? { expectedOutput: options.expectedOutput }
+          : {}),
+        ...(options?.enableSanitizers ? { enableSanitizers: true } : {}),
+        ...(options?.strictInput ? { strictInput: true } : {}),
+      });
       activeSubmissionId.current = submissionId;
       void poll(submissionId, Date.now());
     } catch (err) {
@@ -133,12 +136,8 @@ export function useSubmission(): UseSubmissionResult {
 
   return {
     status,
-    output,
-    stdout,
-    stderr,
+    submission,
     errorMessage,
-    executionTimeMs,
-    memoryKb,
     isProcessing: status === "processing",
     run,
   };
