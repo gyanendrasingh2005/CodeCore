@@ -5,8 +5,11 @@ import path from "path";
 import {
     classifyCompiledRun,
     classifyInterpretedRun,
+    compareOutput,
+    extractCompilerWarnings,
     formatFailureOutput,
     formatSignalMessage,
+    parseCompilerDiagnostics,
     runSubmission,
     type RunResult,
 } from "./execution.ts";
@@ -377,5 +380,242 @@ int main() {
 
     test("no per-job temp directories remain after runs", () => {
         expect(fs.readdirSync(tempRoot)).toEqual([]);
+    });
+});
+
+describe("compiler diagnostics, warnings, and test-case grading", () => {
+    test("parseCompilerDiagnostics extracts GCC file, line, column, severity, and linker errors", () => {
+        const sample = [
+            "/app/code/job-123/main.cpp:5:12: error: expected ';' before 'return'",
+            "/app/code/job-123/main.cpp:4:9: warning: unused variable 'x' [-Wunused-variable]",
+            "/usr/bin/ld: undefined reference to `main'",
+        ].join("\n");
+
+        const parsed = parseCompilerDiagnostics(sample, "cpp");
+        expect(parsed.length).toBe(3);
+        expect(parsed[0]).toMatchObject({
+            file: "main.cpp",
+            line: 5,
+            column: 12,
+            severity: "error",
+        });
+        expect(parsed[1]).toMatchObject({
+            file: "main.cpp",
+            line: 4,
+            column: 9,
+            severity: "warning",
+        });
+        expect(parsed[2]).toMatchObject({
+            file: "linker",
+            line: null,
+            column: null,
+            severity: "error",
+        });
+        expect(extractCompilerWarnings(parsed)).toContain("unused variable");
+    });
+
+    test("compareOutput normalizes CRLF and trailing whitespace without ignoring internal differences", () => {
+        expect(compareOutput("1 2  \r\n3\n\n", "1 2\n3")).toBe(true);
+        expect(compareOutput("1  2", "1 2")).toBe(false);
+    });
+
+    test("C++ missing semicolon reports structured diagnostic and compileTimeMs", async () => {
+        const result = await runSubmission(
+            "cpp",
+            `#include <iostream>
+using namespace std;
+int main() {
+    cout << "Hello"
+    return 0;
+}`,
+            undefined,
+            tempRoot
+        );
+        expect(result.status).toBe("compile_error");
+        expect(result.verdict).toBe("Compilation Error");
+        expect(typeof result.compileTimeMs).toBe("number");
+        expect(result.executionTimeMs).toBeNull();
+        expect(result.diagnostics.some((d) => d.severity === "error" && d.line !== null)).toBe(true);
+    });
+
+    test("C++ warnings (-Wall -Wextra) are separated from errors on successful compile", async () => {
+        const result = await runSubmission(
+            "cpp",
+            `#include <iostream>
+int main() {
+    int unused_var = 123;
+    std::cout << "ok" << std::endl;
+    return 0;
+}`,
+            undefined,
+            tempRoot
+        );
+        expect(result.status).toBe("success");
+        expect(result.verdict).toBe("Success");
+        expect(typeof result.compileTimeMs).toBe("number");
+        expect(result.compilerWarnings).toContain("unused_var");
+        expect(result.diagnostics.some((d) => d.severity === "warning")).toBe(true);
+    });
+
+    test("C++ SIGSEGV maps conventional POSIX exit code 139 on Linux", async () => {
+        const result = await runSubmission(
+            "cpp",
+            `#include <csignal>
+int main() { raise(SIGSEGV); return 0; }`,
+            undefined,
+            tempRoot
+        );
+        expect(result.status).toBe("runtime_error");
+        expect(result.verdict).toBe("Runtime Error");
+        if (process.platform !== "win32") {
+            expect(result.signal).toBe("SIGSEGV");
+            expect(result.exitCode).toBe(139);
+        }
+    });
+
+    test("multiple test cases return Accepted when all pass", async () => {
+        const result = await runSubmission(
+            "cpp",
+            `#include <iostream>
+int main() { int a, b; std::cin >> a >> b; std::cout << a + b << std::endl; return 0; }`,
+            undefined,
+            tempRoot,
+            {
+                testCases: [
+                    { input: "2 3", expectedOutput: "5", isHidden: false },
+                    { input: "10 20", expectedOutput: "30", isHidden: true },
+                ],
+            }
+        );
+        expect(result.status).toBe("success");
+        expect(result.verdict).toBe("Accepted");
+        expect(result.passedTests).toBe(2);
+        expect(result.totalTests).toBe(2);
+        expect(result.testResults?.[0]?.actualOutput?.trim()).toBe("5");
+        expect(result.testResults?.[1]?.input).toBeUndefined();
+        expect(result.testResults?.[1]?.expectedOutput).toBeUndefined();
+        expect(result.testResults?.[1]?.actualOutput).toBeUndefined();
+    });
+
+    test("multiple test cases return Wrong Answer and protect hidden test data", async () => {
+        const result = await runSubmission(
+            "cpp",
+            `#include <iostream>
+int main() { int a, b; std::cin >> a >> b; std::cout << (a == 10 ? 999 : a + b) << std::endl; return 0; }`,
+            undefined,
+            tempRoot,
+            {
+                testCases: [
+                    { input: "2 3", expectedOutput: "5", isHidden: false },
+                    { input: "10 20", expectedOutput: "30", isHidden: true },
+                ],
+            }
+        );
+        expect(result.status).toBe("wrong_answer");
+        expect(result.verdict).toBe("Wrong Answer");
+        expect(result.passedTests).toBe(1);
+        expect(result.totalTests).toBe(2);
+        expect(result.testResults?.[1]?.passed).toBe(false);
+        expect(result.testResults?.[1]?.input).toBeUndefined();
+        expect(result.testResults?.[1]?.expectedOutput).toBeUndefined();
+        expect(result.testResults?.[1]?.actualOutput).toBeUndefined();
+    });
+});
+
+describe("standard input handling & optional strict input mode", () => {
+    const oneInt = `#include <iostream>
+using namespace std;
+int main() {
+    int n = -1;
+    cin >> n;
+    cout << n << endl;
+    return 0;
+}`;
+    const twoInt = `#include <iostream>
+using namespace std;
+int main() {
+    int a = -1, b = -1;
+    cin >> a >> b;
+    cout << a << " " << b << endl;
+    return 0;
+}`;
+
+    test("single value 10 outputs 10 in both normal and strict modes", async () => {
+        const normal = await runSubmission("cpp", oneInt, "10", tempRoot);
+        const strict = await runSubmission("cpp", oneInt, "10", tempRoot, { strictInput: true });
+        expect(normal.stdout.trim()).toBe("10");
+        expect(strict.stdout.trim()).toBe("10");
+        expect(strict.verdict).toBe("Success");
+        expect(strict.stderr).toBe("");
+    });
+
+    test("extra input 10 15 outputs 10 when strictInput is explicitly disabled", async () => {
+        const result = await runSubmission("cpp", oneInt, "10 15", tempRoot, { strictInput: false });
+        expect(result.status).toBe("success");
+        expect(result.verdict).toBe("Success");
+        expect(result.stdout.trim()).toBe("10");
+        expect(result.stderr).toBe("");
+    });
+
+    test("extra input 10 15 is detected automatically by default without modifying stdout", async () => {
+        const result = await runSubmission("cpp", oneInt, "10 15", tempRoot);
+        expect(result.status).toBe("success");
+        expect(result.verdict).toBe("Unused Input Detected");
+        expect(result.stdout.trim()).toBe("10");
+        expect(result.stderr).toContain('Unused input detected: "15"');
+    });
+
+    test("two variables read 10 15 cleanly in strict mode", async () => {
+        const result = await runSubmission("cpp", twoInt, "10 15", tempRoot, { strictInput: true });
+        expect(result.stdout.trim()).toBe("10 15");
+        expect(result.verdict).toBe("Success");
+        expect(result.stderr).toBe("");
+    });
+
+    test("trailing whitespace after 10 is NOT flagged in strict mode", async () => {
+        const result = await runSubmission("cpp", oneInt, "10   \n\t  ", tempRoot, { strictInput: true });
+        expect(result.stdout.trim()).toBe("10");
+        expect(result.verdict).toBe("Success");
+        expect(result.stderr).toBe("");
+    });
+
+    test("empty input triggers EOF note in strict mode and does not hang", async () => {
+        const result = await runSubmission("cpp", oneInt, "", tempRoot, { strictInput: true });
+        expect(result.status).toBe("success");
+        expect(result.stdout.trim()).toBe("-1");
+        expect(result.stderr).toContain("EOF");
+    });
+
+    test("non-numeric input abc reports parsing failure in strict mode", async () => {
+        const result = await runSubmission("cpp", oneInt, "abc", tempRoot, { strictInput: true });
+        expect(result.verdict).toBe("Input Parsing Failed");
+        expect(result.stderr).toContain("Input parsing failed");
+        expect(result.stderr).toContain("abc");
+    });
+
+    test("sequential runs 10 then 20 never leak stale input", async () => {
+        const r1 = await runSubmission("cpp", oneInt, "10", tempRoot, { strictInput: true });
+        const r2 = await runSubmission("cpp", oneInt, "20", tempRoot, { strictInput: true });
+        expect(r1.stdout.trim()).toBe("10");
+        expect(r2.stdout.trim()).toBe("20");
+        expect(r1.stderr).toBe("");
+        expect(r2.stderr).toBe("");
+    });
+
+    test("sync_with_stdio(false) is still inspected accurately in strict mode", async () => {
+        const fastIo = `#include <iostream>
+using namespace std;
+int main() {
+    ios::sync_with_stdio(false);
+    cin.tie(nullptr);
+    int n = 0;
+    cin >> n;
+    cout << n << "\\n";
+    return 0;
+}`;
+        const result = await runSubmission("cpp", fastIo, "10 15", tempRoot, { strictInput: true });
+        expect(result.stdout.trim()).toBe("10");
+        expect(result.verdict).toBe("Unused Input Detected");
+        expect(result.stderr).toContain('Unused input detected: "15"');
     });
 });
